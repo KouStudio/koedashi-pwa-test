@@ -1,0 +1,6 @@
+(function(root){'use strict';
+const norm=s=>String(s||'').normalize('NFKC').toLocaleLowerCase();
+function sort(items,mode='new'){return [...items].sort((a,b)=>{if(mode==='name')return a.name.localeCompare(b.name,'ja',{numeric:true})||a.key.localeCompare(b.key);const ak=Number.isFinite(a.importedAt),bk=Number.isFinite(b.importedAt);if(ak!==bk)return ak?-1:1;if(ak&&a.importedAt!==b.importedAt)return (a.importedAt-b.importedAt)*(mode==='old'?1:-1);if(ak&&(a.importOrder||0)!==(b.importOrder||0))return ((a.importOrder||0)-(b.importOrder||0))*(mode==='old'?1:-1);return (a.legacyOrder||0)-(b.legacyOrder||0)||a.key.localeCompare(b.key);});}
+function entries(takes,pads){const ids=new Set(takes.map(t=>t.id));return [...takes.map((t,i)=>({...t,key:'take:'+t.id,kind:'take',legacyOrder:i})),...pads.filter(p=>!ids.has(p.sourceTakeId)).map((p,i)=>({...p,key:'pad:'+p.id,kind:'pad',legacyOrder:takes.length+i}))];}
+const api={norm,sort,entries,matches:(item,q)=>norm(item.name+' '+(item.sourceFileName||'')).includes(norm(q)),recent:(items,q='')=>sort(items.filter(i=>Number.isFinite(i.importedAt)&&api.matches(i,q))).slice(0,3)};root.KoedashiCatalog=api;if(typeof module!=='undefined')module.exports=api;
+})(globalThis);

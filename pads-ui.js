@@ -4,7 +4,7 @@ const $k=id=>document.getElementById(id),S=window.SoraSafe,D=window.KoedashiData
 const V=window.KoedashiVolume,volumeOpen=new Set(),drafts=new KoedashiPadDrafts(store),padSessions=new Map();
 const padWav=KoedashiPadExport.ui(store);
 const budget=(navigator.deviceMemory&&navigator.deviceMemory<=2?64:128)*1048576;
-let drag=null;
+let drag=null,lastSceneCreate=-Infinity;
 let ready=false,busy=false,hydrating=false,mode='pads',sceneId=null,editingPadId=null,layout={},scenes=[],pads=[],serial=Promise.resolve(),sceneReady=Promise.resolve();
 const buttons=new Map(),labels=new Map(),editStates=new Map();let latestEdit=null,lastKey=null,saveFailure=false,wasPlaying=false;
 const message=(text,error=false)=>{$k('koStatus').textContent=text;$k('koStatus').className=error?'hint rec-error':'hint';};
@@ -52,7 +52,7 @@ function refresh(){performanceView.lock(busy||!ready||R.isRecording()||R.isResto
 async function reload(){const data=await store.layout();scenes=data.scenes;pads=data.pads;for(const pad of pads){const pending=volumes.pending(pad.id);if(pending!==undefined)pad.volume=pending;}layout=data.layout;sceneId=scenes.some(s=>s.id===sceneId)?sceneId:layout.sceneId||scenes[0]?.id;render();}
 function render(){performanceView.render(scenes,pads,sceneId,player);
  drag?.cancel('一覧が更新されたため、並べ替えをキャンセルしました。');
- const select=$k('koSceneSelect');select.replaceChildren();for(const scene of scenes){const o=document.createElement('option');o.value=scene.id;o.textContent=scene.name;select.append(o);}select.value=sceneId||'';
+ const select=$k('koSceneSelect');select.replaceChildren();for(const scene of scenes){const o=document.createElement('option');o.value=scene.id;o.textContent=window.KoedashiMaintenance?.sceneLabel(scene,scenes,pads)||scene.name;select.append(o);}select.value=sceneId||'';
  $k('koPadGrid').replaceChildren();buttons.clear();labels.clear();volumeWidgets.clear();const group=pads.filter(p=>p.sceneId===sceneId).sort((a,b)=>a.order-b.order||a.id.localeCompare(b.id));
  $k('koPadEmpty').hidden=!!group.length;$k('koPadSetup').open=!group.length;
  for(const [i,pad]of group.entries()){
@@ -63,7 +63,7 @@ function render(){performanceView.render(scenes,pads,sceneId,player);
   play.append(title,length,state);play.addEventListener('click',()=>{if(drag?.active)return;B.stopPreview();void player.play(pad.id);});buttons.set(pad.id,play);labels.set(pad.id,state);
   const menu=document.createElement('details');menu.className='ko-menu';const summary=document.createElement('summary');summary.textContent='メニュー ⋯';summary.setAttribute('aria-label',pad.name+'のメニュー');menu.append(summary);
   function action(label,fn,disabled=false){const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.addEventListener('click',()=>{menu.open=false;fn();});menu.append(b);return b;}
-  action('名前変更',()=>{stopAll();const name=window.prompt('パッド名',pad.name);if(name?.trim())void operation(async()=>{await store.rename('pads',pad.id,name);markChanged();if(editingPadId===pad.id)B.rename(name.trim().slice(0,80)+'.wav');window.KoedashiDiagnostics?.record('pad-renamed',{id:pad.id});},{prepare:false,stage:'パッド名変更',targetId:pad.id});});
+  action('名前変更',()=>{stopAll();const name=window.prompt('パッド名',pad.name);if(name?.trim()&&(!scenes.some(s=>s.name===name.trim())||confirm('同名のシーンがあります。別シーンとして新しく作成しますか？')))void operation(async()=>{await store.rename('pads',pad.id,name);markChanged();if(editingPadId===pad.id)B.rename(name.trim().slice(0,80)+'.wav');window.KoedashiDiagnostics?.record('pad-renamed',{id:pad.id});},{prepare:false,stage:'パッド名変更',targetId:pad.id});});
   action('音声の編集',()=>void editPad(pad.id));
   action('WAVに書き出し',()=>void padWav.export(pad.id),!pad.original&&!pad.edit);
   const up=action('前へ',()=>void operation(async()=>{await store.reorder('pads',pad.id,-1);markChanged();}),i===0);up.dataset.edge=i===0?'yes':'no';
@@ -126,10 +126,10 @@ async function registerState(state,sourceTakeId=null,suggested=''){
  const range=$k('koRegisterRange').checked;let data=state.data;
  if(range){const a=Math.round(state.a*state.sr),b=Math.round(state.b*state.sr);if(b-a<2)throw Error('登録する範囲を選択してください。');data=AudioEngine.range(data,a,b);}
  const bytes=data[0].length*data.length*4,used=pads.filter(p=>p.sceneId===sceneId).reduce((n,p)=>{const a=p.edit||p.original;return n+a.frames*a.channelsCount*4;},0);
- if(used+bytes>budget)throw Error('シーンの事前読込目安（'+budget/1048576+'MiB）を超えます。短い範囲を登録するか、別シーンへ分けてください。');
+ if(used+bytes>budget){window.KoedashiDiagnostics?.record('pad-register-limit',{sceneId,sceneCount:scenes.length,projectPads:pads.length,scenePads:pads.filter(p=>p.sceneId===sceneId).length,usedPCM:used,addedPCM:bytes,budget});throw Error('シーンの事前読込目安（'+budget/1048576+'MiB）を超えます。現在 '+pads.filter(p=>p.sceneId===sceneId).length+'パッド・'+(used/1048576).toFixed(1)+'MiB／追加 '+(bytes/1048576).toFixed(1)+'MiB。件数12の制限ではありません。短い範囲を登録するか、別シーンへ分けてください。');}
  await operation(async()=>{
   const pcm=await D.Codec.pack({...state,data,a:0,b:data[0].length/state.sr,pos:0,zoom:1,marks:[]});
-  await store.createPad(sceneId,name,pcm,sourceTakeId);markChanged();mode='pads';await store.saveLayout(currentLayout());message('パッドを保存しました。再生可能になってからタップしてください。');
+  await store.createPad(sceneId,name,pcm,sourceTakeId,state.filename||'');markChanged();mode='pads';await store.saveLayout(currentLayout());message('パッドを保存しました。再生可能になってからタップしてください。');
  });
 }
 async function registerCurrent(){try{await registerState(B.capture(),B.context().type==='take'?B.context().id:null);}catch(e){message('登録できません：'+problem(e),true);}}
@@ -158,8 +158,8 @@ $k('koFile').addEventListener('change',e=>{const file=e.target.files[0];e.target
 $k('koSavePad').addEventListener('click',()=>window.KoedashiPadSaveUI?.open());
 for(const event of ['pointerdown','focus'])$k('koSceneSelect').addEventListener(event,stopAll);
 $k('koSceneSelect').addEventListener('change',e=>{const id=e.target.value;player.cancelPreparation();void operation(async()=>{await queue.flushAll();const next={...currentLayout(),sceneId:id};await store.saveLayout(next);sceneId=id;markChanged();});});
-$k('koSceneNew').addEventListener('click',()=>{stopAll();const name=window.prompt('新しいシーン名','シーン'+(scenes.length+1));if(name?.trim())void operation(async()=>{const scene=await store.createScene(name);markChanged();sceneId=scene.id;await store.saveLayout(currentLayout());});});
-$k('koSceneRename').addEventListener('click',()=>{stopAll();const name=window.prompt('シーン名',scenes.find(s=>s.id===sceneId)?.name||'');if(name?.trim())void operation(async()=>{await store.rename('scenes',sceneId,name);markChanged();});});
+$k('koSceneNew').addEventListener('click',()=>{if(busy||!ready||performance.now()-lastSceneCreate<700)return;lastSceneCreate=performance.now();stopAll();const name=window.prompt('新しいシーン名','シーン'+(scenes.length+1));if(name?.trim()&&(!scenes.some(s=>s.name===name.trim())||confirm('同名のシーンがあります。別シーンとして新しく作成しますか？')))void operation(async()=>{const scene=await store.createScene(name);markChanged();sceneId=scene.id;await store.saveLayout(currentLayout());});});
+$k('koSceneRename').addEventListener('click',()=>{stopAll();const name=window.prompt('シーン名',scenes.find(s=>s.id===sceneId)?.name||'');if(name?.trim()&&(!scenes.some(s=>s.name===name.trim())||confirm('同名のシーンがあります。別シーンとして新しく作成しますか？')))void operation(async()=>{await store.rename('scenes',sceneId,name);markChanged();});});
 for(const [id,direction]of [['koSceneUp',-1],['koSceneDown',1]])$k(id).addEventListener('click',()=>{void operation(async()=>{await store.reorder('scenes',sceneId,direction);markChanged();});});
 $k('koSceneDelete').addEventListener('click',()=>{stopAll();if(window.confirm('このシーンと含まれるパッドを削除します。元の録音テイクは削除しません。必要なら先にバックアップを保存してください。'))void operation(async()=>{await queue.flushAll();const ids=pads.filter(p=>p.sceneId===sceneId).map(p=>p.id);sceneId=await store.removeScene(sceneId);for(const id of ids){volumes.drop(id);dropEdit(id);}if(ids.includes(editingPadId)){editingPadId=null;latestEdit=null;B.setContext({type:'file',id:null});B.restore(null);}markChanged();});});
 $k('koBackup').addEventListener('click',()=>{void modeTo('record').then(()=>{document.getElementById('safeAdvanced').open=true;document.getElementById('safeMakeBackup').scrollIntoView({block:'center'});});});
@@ -177,7 +177,7 @@ B.onContext((next,state)=>{if(next.type==='pad'&&!hydrating&&state){editingPadId
 for(const type of ['visibilitychange','pagehide']){const target=type==='visibilitychange'?document:window;target.addEventListener(type,()=>{if(type==='pagehide'||document.hidden){stopAll();if(editingPadId)padEditChanged(B.capture());void queue.flushAll().catch(()=>{});void volumes.flushAll().catch(()=>{});}});}
 window.addEventListener('beforeunload',e=>{if(busy||queue.busy()||volumes.busy()||volumes.failed()||saveFailure){e.preventDefault();e.returnValue='';}});
 window.KoedashiPads={
- navigate:modeTo,diagnostics(){return {sceneId,mode,generation:player.generation,audioState:player.context?.state,bytes:player.bytes,pads:[...player.states].map(([id,s])=>{const pad=pads.find(p=>p.id===id),pcm=pad?.edit||pad?.original;return {id,...s,sceneId:pad?.sceneId,sourceTakeId:pad?.sourceTakeId,sr:pcm?.sr,frames:pcm?.frames,channels:pcm?.channelsCount,volume:player.volumes.get(id)};})};},refreshRestoreState(){applyMode();refresh();},stopAll,registerTake,registerCurrent,saveInfo,savePadChoice,resetRegistered,checkpoint(){if(editingPadId)padEditChanged(B.capture());},
+ navigate:modeTo,openPad:editPad,async flushForBackup(){await serial;if(editingPadId)padEditChanged(B.capture());await queue.flushAll().catch(()=>{});await volumes.flushAll().catch(()=>{});},async bulkRemoveScenes(ids){if(R.isRecording()||R.isRestoring()||B.isBusy()||window.KoedashiPasteSession?.hasPending())throw Error('編集中の処理を保存してから整理してください。');await window.KoedashiPads.beforeImport();let finished=false,committed=false;try{await R.flush();if(R.unsaved())throw Error('未保存の素材があります。保存・救出を先に完了してください。');if(!await KoedashiMaintenance.approved(store))throw Error('現在のバックアップ照合が必要です。');const staged=await KoedashiMaintenance.prepareScenes(store,ids),result=await KoedashiMaintenance.removeScenes(store,ids,staged);committed=true;for(const id of result.padIds){volumes.drop(id);dropEdit(id);padSessions.delete(id);}if(result.padIds.includes(editingPadId)){editingPadId=null;latestEdit=null;B.setContext({type:'file',id:null});B.restore(null);}markChanged();await R.refreshAfterMaintenance();await window.KoedashiPads.afterImport(true);finished=true;return result;}catch(e){e.committed=committed;throw e;}finally{if(!finished)await window.KoedashiPads.afterImport(false);}},diagnostics(){return {sceneId,mode,sceneCount:scenes.length,projectPadCount:pads.length,scenePadCount:pads.filter(p=>p.sceneId===sceneId).length,scenePCMBudget:budget,generation:player.generation,audioState:player.context?.state,bytes:player.bytes,pads:[...player.states].map(([id,s])=>{const pad=pads.find(p=>p.id===id),pcm=pad?.edit||pad?.original;return {id,...s,sceneId:pad?.sceneId,sourceTakeId:pad?.sourceTakeId,sr:pcm?.sr,frames:pcm?.frames,channels:pcm?.channelsCount,volume:player.volumes.get(id)};})};},refreshRestoreState(){applyMode();refresh();},stopAll,registerTake,registerCurrent,saveInfo,savePadChoice,resetRegistered,checkpoint(){if(editingPadId)padEditChanged(B.capture());},
  showEditor(){if(ready&&!busy){mode='edit';applyMode();void store.saveLayout(currentLayout()).catch(e=>showSave('保存失敗：'+problem(e),true));}},
  hasData:()=>scenes.length>0||pads.length>0,
  safeStatusChanged(text){$k('koSafeSummary').textContent='録音保存：'+text;$k('koSafeSummary').dataset.warning=/保存失敗|保存中|不整合|確認要/.test(text)?'yes':'no';},
@@ -223,5 +223,5 @@ async function boot(){
  }catch(e){saveFailure=true;showSave('保存領域の準備失敗：'+problem(e),true);message('元のSAFEデータは変更していません。'+problem(e),true);}
  finally{applyMode();refresh();}
 }
-applyMode();void boot();
+applyMode();refresh();void boot();
 })();

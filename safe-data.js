@@ -5,13 +5,16 @@ const MAX_BACKUP=1024*1048576, MAGIC='SORA_SAFE_BACKUP_1\n', MAGIC2='KOEDASHI_BA
 const fail=message=>{throw Error(message);};
 const mediaType=t=>typeof t==='string'&&t.length<=100&&(t===''||/^audio\/[a-z0-9.+-]+(?:;[\x20-\x7e]*)?$/i.test(t)||/^video\/(?:webm|mp4|ogg)(?:;[\x20-\x7e]*)?$/i.test(t));
 const uid=()=>root.crypto.randomUUID();
-const hash=async blob=>Array.from(new Uint8Array(await root.crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
+if(typeof module!=='undefined'&&!root.KoedashiDigest)root.KoedashiDigest=require('./sha256-stream.js');
+const hash=async(blob,onProgress)=>root.KoedashiDigest?root.KoedashiDigest.hash(blob,onProgress):Array.from(new Uint8Array(await root.crypto.subtle.digest('SHA-256',await blob.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
 const request=r=>new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
 class Store{
- constructor(factory=root.indexedDB,name='koedashi-local-v1'){this.factory=factory;this.name=name;this.db=null;}
+ constructor(factory=root.indexedDB,name){this.factory=factory;this.projectDefault=name===undefined;this.name=name||'koedashi-local-v1';this.db=null;}
+
  async open(){
   if(!this.factory)fail('IndexedDBを利用できません。録音の永続保存を開始できません。');
   if(this.db)return this;
+  if(this.projectDefault&&root.KoedashiProjects){await root.KoedashiProjects.ready;this.name=root.KoedashiProjects.current.dbName;}
   const r=this.factory.open(this.name,1);
   r.onupgradeneeded=()=>{
    const db=r.result;db.createObjectStore('takes',{keyPath:'id'});
@@ -26,17 +29,19 @@ class Store{
  transaction(names,mode,body){
   return new Promise((resolve,reject)=>{
    let tx,result,error;
+   const projectWrite=mode==='readwrite'&&root.KoedashiProjects?.owns(this.name);
+   if(projectWrite)names=[...new Set([...names,'meta'])];
    try{try{tx=this.db.transaction(names,mode,mode==='readwrite'?{durability:'strict'}:undefined);}catch{tx=this.db.transaction(names,mode);}}
    catch(e){reject(e);return;}
    tx.oncomplete=()=>resolve(result);tx.onabort=()=>reject(error||tx.error||Error('保存トランザクションが中断されました。'));
    tx.onerror=()=>{};
    const abort=e=>{error=e;try{tx.abort();}catch{reject(e);}};
-   try{body(tx,value=>{result=value;},abort);}catch(e){abort(e);}
+   try{if(projectWrite)tx.objectStore('meta').put({key:'project-updated',value:Date.now()});body(tx,value=>{result=value;},abort);}catch(e){abort(e);}
   });
  }
  async list(){return this.transaction(['takes','meta'],'readonly',(tx,set)=>{const r=tx.objectStore('takes').getAll(),m=tx.objectStore('meta').get('selection');let takes,selection;const done=()=>{if(takes!==undefined&&selection!==undefined)set({takes:takes.sort((a,b)=>a.created-b.created),selected:selection});};r.onsuccess=()=>{takes=r.result;done();};m.onsuccess=()=>{selection=m.result?.value||null;done();};});}
  async create(name,id=uid()){
-  const record={id,name:name.slice(0,80),created:Date.now(),status:'recording',chunkCount:0,bytes:0,lastMs:0,elapsed:0,mime:'',revision:0};
+  const record={id,name:name.slice(0,80),created:Date.now(),importedAt:Date.now(),status:'recording',chunkCount:0,bytes:0,lastMs:0,elapsed:0,mime:'',revision:0};
   await this.transaction(['takes','meta'],'readwrite',(tx,set)=>{tx.objectStore('takes').add(record);tx.objectStore('meta').put({key:'selection',value:id});set(record);});return record;
  }
  async markStarted(id,recordedAt,name){
@@ -131,27 +136,28 @@ const PCM={
   return {...state,original,data,sr:edit.sr,a:edit.a,b:edit.b,pos:edit.pos,zoom:edit.zoom,marks:edit.marks.slice(),raw:false,undo:[],redo:[],clip:null,meta:(data[0].length/edit.sr).toFixed(2)+'秒 · '+edit.sr+' Hz · '+data.length+'ch · 復元'};
  }
 };
-async function makeBackup(rows,selected,padBundle=null){
+async function makeBackup(rows,selected,padBundle=null,onProgress=()=>{}){
+ const totalBlocks=rows.reduce((n,r)=>n+r.chunks.length+(r.edit?.channels||[]).reduce((m,c)=>m+c.length,0),0)+(padBundle?.pads||[]).reduce((n,p)=>n+[p.original,p.edit].filter(Boolean).reduce((m,v)=>m+v.channels.reduce((j,c)=>j+c.length,0),0),0);let verifiedBlocks=0,verifiedBytes=0;const totalBytes=rows.reduce((n,r)=>n+r.chunks.reduce((k,c)=>k+c.blob.size,0)+(r.edit?.channels||[]).reduce((k,c)=>k+c.reduce((j,b)=>j+b.blob.size,0),0),0)+(padBundle?.pads||[]).reduce((n,p)=>n+[p.original,p.edit].filter(Boolean).reduce((k,v)=>k+v.channels.reduce((j,c)=>j+c.reduce((m,b)=>m+b.blob.size,0),0),0),0);let currentItem="";
  const sections=[],takes=[];let offset=0;
- async function add(blob,digest){const actual=await hash(blob);if(digest&&digest!==actual)fail('保存データの検証に失敗しました。バックアップ成功とは表示しません。');const descriptor={offset,size:blob.size,hash:actual,type:blob.type};sections.push(blob);offset+=blob.size;if(offset>MAX_BACKUP)fail('バックアップの1GiB目安を超えます。個別WAV保存も利用してください。');return descriptor;}
+ async function add(blob,digest){const actual=await hash(blob,(done)=>onProgress({stage:'音声ハッシュ検証',doneBytes:verifiedBytes+done,totalBytes,item:currentItem}));if(digest&&digest!==actual)fail('音声検証に失敗：'+currentItem+'。元データは変更していません。');verifiedBlocks++;verifiedBytes+=blob.size;onProgress({doneBytes:verifiedBytes,totalBytes,stage:'音声ハッシュ検証',doneFiles:verifiedBlocks,totalFiles:totalBlocks,item:currentItem});const descriptor={offset,size:blob.size,hash:actual,type:blob.type};sections.push(blob);offset+=blob.size;if(offset>MAX_BACKUP)fail('バックアップの1GiB目安を超えます。個別WAV保存も利用してください。');return descriptor;}
  for(const row of rows){
-  const t=row.take,original=[];
-  if(!row.chunks.length)continue;
+  const t=row.take,original=[];currentItem='素材「'+t.name+'」 ('+t.id+')';onProgress({stage:'音声情報の検証',item:currentItem});
+  if(!row.chunks.length)fail('音声がない素材を検出：'+currentItem+'。不完全なバックアップの作成を中止しました。');
   if(row.chunks.length!==t.chunkCount||row.chunks.reduce((n,c)=>n+c.blob.size,0)!==t.bytes)fail('元チャンクの件数・容量が一致しません。');
   for(let i=0;i<row.chunks.length;i++){const c=row.chunks[i];if(c.index!==i)fail('元チャンクが欠落しています。');original.push({...await add(c.blob,c.hash),lastMs:c.lastMs});}
   let edit=null;if(row.edit){validateEdit(row.edit);edit={...row.edit,channels:[]};for(const channel of row.edit.channels){const parts=[];for(const c of channel)parts.push(await add(c.blob,c.hash));edit.channels.push(parts);}delete edit.takeId;}
-  takes.push({id:t.id,name:t.name,mime:t.mime,status:t.status,created:t.created,...(t.recordedAt!==undefined?{recordedAt:t.recordedAt}:{}),elapsed:t.elapsed,lastMs:t.lastMs,reason:t.reason||'',original,edit});
+  takes.push({id:t.id,name:t.name,mime:t.mime,status:t.status,created:t.created,...(t.recordedAt!==undefined?{recordedAt:t.recordedAt}:{}),...(Number.isFinite(t.importedAt)?{importedAt:t.importedAt,importOrder:t.importOrder||0}:{}),...(typeof t.sourceFileName==='string'?{sourceFileName:t.sourceFileName.slice(0,255)}:{}),elapsed:t.elapsed,lastMs:t.lastMs,reason:t.reason||'',original,edit});
  }
  const scenes=padBundle?.scenes||[],pads=[];
  async function encodePCM(pcm){validateEdit(pcm);if(pcm.mode!=='pcm')fail('パッドのPCMがありません。');const value={...pcm,channels:[]};for(const channel of pcm.channels){const parts=[];for(const c of channel)parts.push(await add(c.blob,c.hash));value.channels.push(parts);}return value;}
- if(padBundle)for(const p of padBundle.pads){if(p.volume!==undefined&&(!Number.isInteger(p.volume)||p.volume<0||p.volume>200||p.volume%10))fail('パッドの音量情報が不正です。');pads.push({id:p.id,sceneId:p.sceneId,name:p.name,order:p.order,created:p.created,sourceTakeId:p.sourceTakeId||null,...(p.volume!==undefined?{volume:p.volume}:{}),original:await encodePCM(p.original),edit:p.edit?await encodePCM(p.edit):null});}
+ if(padBundle)for(const p of padBundle.pads){currentItem='パッド「'+p.name+'」 ('+p.id+')';onProgress({stage:'音声情報の検証',item:currentItem});if(p.volume!==undefined&&(!Number.isInteger(p.volume)||p.volume<0||p.volume>200||p.volume%10))fail('パッドの音量情報が不正です。');pads.push({id:p.id,sceneId:p.sceneId,name:p.name,order:p.order,created:p.created,sourceTakeId:p.sourceTakeId||null,...(typeof p.sourceFileName==='string'?{sourceFileName:p.sourceFileName.slice(0,255)}:{}),...(p.volume!==undefined?{volume:p.volume}:{}),original:await encodePCM(p.original),edit:p.edit?await encodePCM(p.edit):null});}
  if(!takes.length&&!scenes.length)fail('バックアップできるデータがありません。');
- const metadata=padBundle?{version:2,created:Date.now(),selected,takes,scenes,layout:padBundle.layout,pads}:{version:1,created:Date.now(),selected,takes};
+ const metadata=padBundle?{version:2,created:Date.now(),selected,takes,scenes,layout:padBundle.layout,pads,...(padBundle.project?{project:padBundle.project}:{})}:{version:1,created:Date.now(),selected,takes};
  const json=new TextEncoder().encode(JSON.stringify({...metadata,metadataHash:await hash(new Blob([JSON.stringify(metadata)]))}));if(json.length>2*1048576)fail('バックアップ情報が大きすぎます。');
  const size=new ArrayBuffer(4);new DataView(size).setUint32(0,json.length,true);
  return new Blob([padBundle?MAGIC2:MAGIC,size,json,...sections],{type:'application/octet-stream'});
 }
-async function parseBackup(file,onProgress=()=>{}){
+async function parseBackup(file,onProgress=()=>{},options={}){
  const report=value=>{try{onProgress(value);}catch{}};report({stage:'バックアップ構造確認'});
  if(file.size>MAX_BACKUP+2*1048576+64)fail('バックアップが大きすぎます。');
  const text=await file.slice(0,32).text(),magic=text.startsWith(MAGIC2)?MAGIC2:text.startsWith(MAGIC)?MAGIC:null;if(!magic)fail('SORA / KOEDASHIバックアップ形式ではありません。');
@@ -166,7 +172,7 @@ async function parseBackup(file,onProgress=()=>{}){
  async function get(d){
   if(!d||!Number.isSafeInteger(d.size)||d.size<1||d.size>MAX_BACKUP||d.offset!==offset||base+offset+d.size>file.size||!/^[0-9a-f]{64}$/.test(d.hash)||(!mediaType(d.type)&&d.type!=='application/octet-stream'))fail('バックアップ音声の範囲が不正です。');
   const blob=file.slice(base+offset,base+offset+d.size,d.type);offset+=d.size;
-  const bytes=await blob.arrayBuffer();const digest=Array.from(new Uint8Array(await root.crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');if(digest!==d.hash)fail('バックアップのチェックサムが一致しません。既存データは変更していません。');doneFiles++;report({stage:'音声ブロック検証',doneBytes:offset,totalBytes:file.size-base,doneFiles,totalFiles:descriptorCount});return {blob:new Blob([bytes],{type:d.type}),hash:d.hash};
+  const digest=await hash(blob);const bytes=options.retainBlobs===false?null:await blob.arrayBuffer();if(digest!==d.hash)fail('バックアップのチェックサムが一致しません。既存データは変更していません。');doneFiles++;report({stage:'音声ブロック検証',doneBytes:offset,totalBytes:file.size-base,doneFiles,totalFiles:descriptorCount});return {blob:bytes?new Blob([bytes],{type:d.type}):blob,hash:d.hash};
  }
  for(const t of header.takes){
   if(t.recordedAt!==undefined&&!finite(t.recordedAt,0,8640000000000000))fail('録音開始日時が不正です。');
@@ -176,7 +182,7 @@ async function parseBackup(file,onProgress=()=>{}){
   if(!chunks.length)fail('原音がありません。');
   let edit=null;
   if(t.edit){edit={...t.edit,channels:[]};if(!Array.isArray(t.edit.channels)||t.edit.channels.length>2)fail('編集情報が不正です。');for(const channel of t.edit.channels){if(!Array.isArray(channel)||channel.length>2048)fail('PCMブロック数が不正です。');const blocks=[];for(const d of channel)blocks.push(await get(d));edit.channels.push(blocks);}validateEdit(edit);if(edit.mode==='pcm')await validateSamples(edit);}
-  rows.push({take:{id:t.id,name:t.name,mime:t.mime,status:t.status,created:t.created,...(t.recordedAt!==undefined?{recordedAt:t.recordedAt}:{}),elapsed:t.elapsed,lastMs:t.lastMs,reason:typeof t.reason==='string'?t.reason.slice(0,1000):'',chunkCount:chunks.length,bytes:chunks.reduce((n,c)=>n+c.size,0),revision:edit?1:0},chunks,edit});
+  rows.push({take:{id:t.id,name:t.name,mime:t.mime,status:t.status,created:t.created,...(t.recordedAt!==undefined?{recordedAt:t.recordedAt}:{}),...(Number.isFinite(t.importedAt)?{importedAt:t.importedAt,importOrder:t.importOrder||0}:{}),...(typeof t.sourceFileName==='string'?{sourceFileName:t.sourceFileName.slice(0,255)}:{}),elapsed:t.elapsed,lastMs:t.lastMs,reason:typeof t.reason==='string'?t.reason.slice(0,1000):'',chunkCount:chunks.length,bytes:chunks.reduce((n,c)=>n+c.size,0),revision:edit?1:0},chunks,edit});
  }
  async function validateSamples(pcm){for(const channel of pcm.channels)for(const part of channel){const values=new Float32Array(await part.blob.arrayBuffer());for(const value of values)if(!Number.isFinite(value))fail('編集PCMに不正なサンプルがあります。保存を中止しました。');}}
  const scenes=[],pads=[];let layout=null;
@@ -185,11 +191,11 @@ async function parseBackup(file,onProgress=()=>{}){
   if(!Array.isArray(header.scenes)||!header.scenes.length||!Array.isArray(header.pads)||header.pads.length>256)fail('シーン／パッド数が不正です。');
   const sceneIds=new Set(),padIds=new Set();
   for(const scene of header.scenes){if(typeof scene.id!=='string'||sceneIds.has(scene.id)||typeof scene.name!=='string'||!scene.name.trim()||scene.name.length>80||!Number.isSafeInteger(scene.order)||scene.order<0)fail('シーン情報が不正です。');sceneIds.add(scene.id);scenes.push({id:scene.id,name:scene.name,order:scene.order,created:finite(scene.created,0,1e15)?scene.created:Date.now()});}
-  for(const p of header.pads){if(p.volume!==undefined&&(!Number.isInteger(p.volume)||p.volume<0||p.volume>200||p.volume%10))fail('パッドの音量情報が不正です。');if(typeof p.id!=='string'||padIds.has(p.id)||!sceneIds.has(p.sceneId)||typeof p.name!=='string'||!p.name.trim()||p.name.length>80||!Number.isSafeInteger(p.order)||p.order<0)fail('パッド情報が不正です。');padIds.add(p.id);pads.push({id:p.id,sceneId:p.sceneId,name:p.name,order:p.order,created:finite(p.created,0,1e15)?p.created:Date.now(),sourceTakeId:typeof p.sourceTakeId==='string'?p.sourceTakeId:null,...(p.volume!==undefined?{volume:p.volume}:{}),original:await decodePCM(p.original),edit:p.edit?await decodePCM(p.edit):null,revision:p.edit?1:0});}
+  for(const p of header.pads){if(p.volume!==undefined&&(!Number.isInteger(p.volume)||p.volume<0||p.volume>200||p.volume%10))fail('パッドの音量情報が不正です。');if(typeof p.id!=='string'||padIds.has(p.id)||!sceneIds.has(p.sceneId)||typeof p.name!=='string'||!p.name.trim()||p.name.length>80||!Number.isSafeInteger(p.order)||p.order<0)fail('パッド情報が不正です。');padIds.add(p.id);pads.push({id:p.id,sceneId:p.sceneId,name:p.name,order:p.order,created:finite(p.created,0,1e15)?p.created:Date.now(),sourceTakeId:typeof p.sourceTakeId==='string'?p.sourceTakeId:null,...(typeof p.sourceFileName==='string'?{sourceFileName:p.sourceFileName.slice(0,255)}:{}),...(p.volume!==undefined?{volume:p.volume}:{}),original:await decodePCM(p.original),edit:p.edit?await decodePCM(p.edit):null,revision:p.edit?1:0});}
   if(scenes.some(scene=>pads.filter(p=>p.sceneId===scene.id).length>64))fail('1シーンのパッド数が64件を超えます。');
   const v=header.layout;if(!v||!['record','edit','pads','simple'].includes(v.mode)||(v.sceneId&&!sceneIds.has(v.sceneId))||(v.editingPadId&&!padIds.has(v.editingPadId)))fail('画面構成が不正です。');layout={mode:v.mode,sceneId:v.sceneId||scenes[0].id,editingPadId:v.editingPadId||null};
  }
- if(base+offset!==file.size)fail('バックアップ末尾に不正なデータがあります。');return {rows,scenes,pads,layout,selected:typeof header.selected==='string'?header.selected:null};
+ if(base+offset!==file.size)fail('バックアップ末尾に不正なデータがあります。');let project=null;if(header.project!==undefined){const v=header.project;if(!v||typeof v.name!=='string'||!v.name.trim()||v.name.length>80||!Number.isFinite(v.created)||v.created<0||v.created>1e15)fail('プロジェクト情報が不正です。');project={name:v.name,created:v.created};}return {rows,scenes,pads,layout,project,selected:typeof header.selected==='string'?header.selected:null};
 }
 Store.prototype.importBackup=async function(parsed,onProgress=()=>{}){
  let savedRequests=0;const total=parsed.rows.reduce((n,r)=>n+1+r.chunks.length+(r.edit?1:0),0)+(parsed.scenes?.length||0)+(parsed.pads?.length||0)+1+(parsed.layout?1:0);const report=value=>{try{onProgress(value);}catch{}};report({stage:'保存要求を送信',doneFiles:0,totalFiles:total});
@@ -199,10 +205,10 @@ Store.prototype.importBackup=async function(parsed,onProgress=()=>{}){
   const done=()=>{if(++n!==3)return;
    if(pp.result+padMap.size>256){abort(Error('復元後の件数目安を超えます。先に外部バックアップを確認して整理してください。'));return;}
    function write(table,method,value){const request=tx.objectStore(table)[method](value);request.addEventListener('success',()=>{savedRequests++;report(savedRequests===total?{stage:'保存を確定中'}:{stage:'保存要求の確認',doneFiles:savedRequests,totalFiles:total});});return request;}
-   for(const row of parsed.rows){const id=idMap.get(row.take.id);write('takes','add',{...row.take,id,restored:Date.now()});for(const c of row.chunks)write('chunks','add',{...c,takeId:id});if(row.edit)write('edits','add',{...row.edit,takeId:id});}
+   for(const row of parsed.rows){const id=idMap.get(row.take.id);write('takes','add',{...row.take,id,restored:Date.now(),importedAt:Date.now(),importOrder:parsed.rows.indexOf(row)});for(const c of row.chunks)write('chunks','add',{...c,takeId:id});if(row.edit)write('edits','add',{...row.edit,takeId:id});}
    const offset=Math.max(-1,...ss.result.map(s=>s.order))+1;
-   [...(parsed.scenes||[])].sort((a,b)=>a.order-b.order).forEach((s,i)=>write('scenes','add',{...s,id:sceneMap.get(s.id),order:offset+i}));
-   for(const p of parsed.pads||[])write('pads','add',{...p,id:padMap.get(p.id),sceneId:sceneMap.get(p.sceneId),sourceTakeId:idMap.get(p.sourceTakeId)||null});
+   [...(parsed.scenes||[])].sort((a,b)=>a.order-b.order).forEach((s,i)=>write('scenes','add',{...s,id:sceneMap.get(s.id),order:offset+i,updatedAt:Date.now()}));
+   for(const p of parsed.pads||[])write('pads','add',{...p,id:padMap.get(p.id),sceneId:sceneMap.get(p.sceneId),updatedAt:Date.now(),importedAt:Date.now(),sourceTakeId:idMap.get(p.sourceTakeId)||null});
    write('meta','put',{key:'selection',value:idMap.get(parsed.selected)||null});
    if(parsed.layout)write('meta','put',{key:'pad-layout',value:{mode:parsed.layout.mode,sceneId:sceneMap.get(parsed.layout.sceneId),editingPadId:padMap.get(parsed.layout.editingPadId)||null}});
    set(idMap);

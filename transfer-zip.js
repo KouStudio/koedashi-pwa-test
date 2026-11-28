@@ -29,5 +29,6 @@ async function unpack(file,onProgress=()=>{}){
 }
 async function parse(file,onProgress=()=>{}){const bytes=new Uint8Array(await file.slice(0,4).arrayBuffer());if(bytes[0]===0x50&&bytes[1]===0x4b){const {backup,settings}=await unpack(file,onProgress),parsed=await root.SoraSafe.parseBackup(backup,onProgress);parsed.transferSettings={countdown:settings.countdown};return parsed;}if(/\.zip$/i.test(file.name||''))fail('正しいZIPファイルではありません。従来バックアップは元の拡張子で読み込んでください。');return root.SoraSafe.parseBackup(file,onProgress);}
 function applySettings(settings){const check=root.document?.getElementById('recCountdown');if(check)check.checked=settings.countdown;try{root.localStorage.setItem('koedashi.recCountdown',String(settings.countdown));const status=root.document?.getElementById('recCountdownStatus');if(status)status.textContent='';return '';}catch{return 'カウントダウン設定はこの起動中のみ反映します（端末の設定保存を利用できません）。';}}
-const api={MAX,pack,unpack,parse,crc,dateName,applySettings};root.KoedashiTransfer=api;if(typeof module!=='undefined')module.exports=api;
+async function verify(file,onProgress=()=>{}){const {backup,settings}=await unpack(file,onProgress);const parsed=await root.SoraSafe.parseBackup(backup,onProgress,{retainBlobs:false});return {takes:parsed.rows.length,scenes:parsed.scenes.length,pads:parsed.pads.length,project:parsed.project,settings};}
+const api={MAX,pack,unpack,parse,verify,crc,dateName,applySettings};root.KoedashiTransfer=api;if(typeof module!=='undefined')module.exports=api;
 })(globalThis);
